@@ -35,15 +35,14 @@ the author is responsible for it.
 ## What works
 
 Display, touchscreen and the capacitive keys; GPU (Panfrost); Wi-Fi,
-hotspot and Wi-Fi Direct; Bluetooth; GPS; audio (speaker, headphones,
-Bluetooth) and the internal microphone; both cameras, photos and video;
-hardware video decoding and encoding (H.264, HEVC, VP8, MPEG-4, H.263);
+hotspot and Wi-Fi Direct; Bluetooth; GPS; audio (speaker, wired
+headphones and headsets, Bluetooth) and the internal microphone; both
+cameras, photos and video; hardware video decoding and encoding (H.264,
+HEVC, VP8, MPEG-4, H.263); DRM-protected streaming (Widevine L3);
 accelerometer, light sensor and the magnetic cover; microSD, also as
 adoptable storage; USB (MTP, adb, tethering); charging, also with the
 tablet off; file-based encryption; SELinux enforcing; updates through
 LineageOS Recovery.
-
-Not working: the microphone of a wired headset.
 
 ## Differences from the stock firmware
 
