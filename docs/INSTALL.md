@@ -112,7 +112,11 @@ For the **SM-T580** (`gtaxlwifi`) only, not the LTE model (SM-T585).
    first prints an error about `/dev/block/by-name/super` and `Could not
    read partition table`: that is expected, this zip is what creates
    `super`. If the table was already converted,
-   the zip says so and changes nothing.
+   the zip says so and changes nothing. A table changed from `SYSTEM`
+   onwards by a treble ROM (with a `VENDOR` partition, for example) is
+   converted too, without flashing stock first, as long as it still has a
+   partition named `CACHE`: the treble ROM and its data are erased like
+   everything else.
 6. In the recovery: **Apply update → Apply from ADB**. On the computer:
 
    ```sh
@@ -239,6 +243,7 @@ install itself.
 | `This package is for device: gtaxlwifi` | wrong tablet or wrong recovery; nothing was written |
 | `the partition table is not migrated` | install `gtaxlwifi-repartition.zip` first (step 5); nothing was written. On a tablet installed before vendor verification (p23 still named `boot`) the repartition zip only renames p23 to `vbmeta` and **keeps your data**; then install LineageOS again |
 | `partition table not recognised, nothing written` | flash the stock firmware with Odin, then start again |
+| `failed to set up expected mounts for install` (with `Failed to mount /cache`) | the partition table has no partition named `CACHE`, so the recovery runs no zip; nothing was written. Flash the stock firmware, then start again |
 | `older layout` | install `gtaxlwifi-revert-to-factory.zip`, then `gtaxlwifi-repartition.zip` |
 | `the kernel did not reread the table` | the new table is written: **Advanced → Reboot to recovery**, then go on with step 6 |
 | `the kernel still sees the old partitions` | the same |

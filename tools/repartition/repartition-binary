@@ -14,6 +14,10 @@
 # keeps its data. An already converted table is left alone, an unknown one
 # stops everything.
 #
+# A table changed from SYSTEM onwards by another ROM (a treble layout) is
+# converted too, if gtaxl-gpt finds p1-p18 exactly as shipped: everything
+# from SYSTEM onwards is rebuilt, and CACHE is formatted again.
+#
 # Recovery arguments: $1 API version, $2 fd for ui_print, $3 zip path.
 
 OUTFD=$2
@@ -23,6 +27,8 @@ T=/tmp/gtaxl
 LOG=$T/repartition.log
 # first LBAs of metadata, misc and USERDATA in the new table (gtaxl-gpt.c)
 HEADS="8265728 8298496 8300544"
+# first LBA of CACHE, which another layout may have used for something else
+CACHE_FIRST=7471104
 USERDATA_FIRST=8300544
 
 # /proc/self/fd, not >&"$OUTFD": the recovery's shell rejects fds over 9 there
@@ -61,6 +67,10 @@ case $RC in
 3)	ui "Already converted: nothing to do. Install LineageOS."; exit 0 ;;
 4)	die "older layout: install gtaxlwifi-revert-to-factory.zip first, then this zip" ;;
 5)	RENAME=1 ;;
+6)	CHANGED=1
+	ui "Changed from SYSTEM onwards by another ROM: p1-p18 are as shipped,"
+	ui "the rest is rebuilt as shipped and converted"
+	command -v mke2fs >/dev/null 2>&1 || die "mke2fs missing in this recovery" ;;
 *)	die "partition table not recognised, nothing written" ;;
 esac
 
@@ -89,17 +99,27 @@ if [ -n "$RENAME" ]; then
 	exit 0
 fi
 
-# the factory table goes to cache, as the revert zip does
-mkdir -p /tmp/gtaxl-cache
-if mount -t ext4 ${DISK}p20 /tmp/gtaxl-cache 2>>"$LOG"; then
+# the table found goes to cache, as the revert zip does; a changed table
+# only after the new one is in place, when p20 is CACHE again
+dd if=$DISK of=$T/gpt-backup.bin bs=512 skip=$((SECTORS - 33)) count=33 2>>"$LOG"
+save_table() {
+	mkdir -p /tmp/gtaxl-cache
+	mount -t ext4 ${DISK}p20 /tmp/gtaxl-cache 2>>"$LOG" || return 1
 	C=/tmp/gtaxl-cache/gtaxl-first
 	[ -e $C/gpt-lba1-33.bin ] && C=/tmp/gtaxl-cache/gtaxl-previous
 	mkdir -p $C
 	cp "$T/gpt.bin" $C/gpt-lba1-33.bin
-	dd if=$DISK of=$C/gpt-backup.bin bs=512 skip=$((SECTORS - 33)) count=33 2>>"$LOG"
+	cp "$T/gpt-backup.bin" $C/gpt-backup.bin
+	# on a CACHE just formatted, the recovery's logs need cache/recovery
+	# (system:cache 0770, as init.rc makes it)
+	if [ -n "$CHANGED" ] && [ ! -d /tmp/gtaxl-cache/recovery ]; then
+		mkdir /tmp/gtaxl-cache/recovery && chown 1000:2001 /tmp/gtaxl-cache/recovery \
+			&& chmod 0770 /tmp/gtaxl-cache/recovery
+	fi
 	sync; umount /tmp/gtaxl-cache
-	step "factory table saved in cache/${C##*/}"
-fi
+	step "table found saved in cache/${C##*/}"
+}
+[ -n "$CHANGED" ] || save_table
 
 step "computing the new table"
 "$T/gtaxl/gtaxl-gpt" migrate "$T/gpt.bin" "$SECTORS" "$T/primary.bin" "$T/backup.bin" >>"$LOG" 2>&1 \
@@ -110,6 +130,7 @@ write_table
 # Android formats metadata and USERDATA at the first start only if their
 # heads are empty
 step "erasing the old data"
+[ -n "$CHANGED" ] && HEADS="$CACHE_FIRST $HEADS"
 for lba in $HEADS; do
 	dd if=/dev/zero of=$DISK bs=512 seek=$lba count=2048 2>>"$LOG" || die "zeroing LBA $lba"
 done
@@ -120,6 +141,16 @@ blockdev --rereadpt $DISK 2>>"$LOG" \
 sleep 2
 [ "$(cat /sys/class/block/mmcblk0p22/start)" = $USERDATA_FIRST ] && [ -e /sys/class/block/mmcblk0p25 ] \
 	|| die "the kernel still sees the old partitions. The new table is written: reboot to the recovery and install LineageOS"
+
+if [ -n "$CHANGED" ]; then
+	step "formatting CACHE"
+	if [ "$(cat /sys/class/block/mmcblk0p20/start)" = $CACHE_FIRST ] && [ -b ${DISK}p20 ] \
+		&& mke2fs -F -q -t ext4 -b 4096 ${DISK}p20 >>"$LOG" 2>&1; then
+		save_table || ui "the table found could not be saved in cache"
+	else
+		ui "CACHE not formatted: Android formats it at the first start"
+	fi
+fi
 
 ui ""
 ui "Done! Now install LineageOS:"
