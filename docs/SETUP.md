@@ -87,11 +87,11 @@ again afterwards.
 
 ## 3. Proprietary files
 
-Seven files from Samsung and Qualcomm: the GPS daemon and its HAL library,
-the Wi-Fi and Bluetooth firmware, and the video codec firmware.
-`proprietary-files.txt` in the device tree lists them, with the public
-firmware each one comes from and its SHA-1. With the files in a directory,
-at the paths the list gives:
+Nine files: the GPS daemon and its HAL library, the Wi-Fi and Bluetooth
+firmware and the video codec firmware, from Samsung and Qualcomm, and the
+Widevine service from a Pixel image. `proprietary-files.txt` in the device
+tree lists them, with the public firmware each one comes from and its
+SHA-1. With the files in a directory, at the paths the list gives:
 
 ```sh
 cd $TOP/device/samsung/gtaxlwifi
