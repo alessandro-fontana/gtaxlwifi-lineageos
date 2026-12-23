@@ -23,6 +23,13 @@
  * entries used, the rest is cleared, then the factory migration follows.
  * Everything from SYSTEM onwards is erased by the install anyway.
  *
+ * Some tablets have one more partition in the same table: CP_DEBUG as p22 at
+ * the start of the USERDATA area, and USERDATA as p23. That is the factory
+ * table of the SM-T585, which some SM-T580 were given by flashing its PIT.
+ * CP_DEBUG's place goes to vbmeta: migrating moves it to p26, at the end of
+ * USERDATA, and nothing else differs from V3. That entry also tells `revert`
+ * to write the table with CP_DEBUG back.
+ *
  * Works on files only: reads the primary GPT (LBA 1-33) and writes a new
  * primary and backup. The caller writes them to the disk.
  *
@@ -30,10 +37,13 @@
  *   gtaxl-gpt migrate <primary.bin> <disk-sectors> <new-primary> <new-backup>
  *   gtaxl-gpt revert  <primary.bin> <disk-sectors> <new-primary> <new-backup>
  *
- * `status` prints "factory" (exit 0), "migrated" (exit 3), "migrated-v1"
- * (exit 4), "migrated-v2" (exit 5), "changed-from-system" (exit 6) or why
- * the table is not recognised (exit 1). `migrate` accepts a factory, v1, v2
- * or changed-from-system table and writes v3, `revert` accepts v3, v2 or v1.
+ * `status` prints "factory" or "factory-cpdebug" (exit 0), "migrated" or
+ * "migrated-cpdebug" (exit 3), "migrated-v1" (exit 4), "migrated-v2" (exit 5),
+ * "changed-from-system" (exit 6) or why the table is not recognised (exit
+ * 1). `migrate` accepts a factory, v1, v2 or changed-from-system table and
+ * writes v3, `revert` accepts v3, v2 or v1. If CP_DEBUG moves, both print
+ * "cp_debug <from-lba> <to-lba> <sectors>": the caller has to copy it there
+ * before it writes the table.
  *
  * The table keeps Samsung's signatures: HeaderSize 512, disk GUID
  * "ANDROID MMC DISK", every entry GUID "ANDROID " + the first 8 characters of
@@ -94,6 +104,13 @@ static const struct layout V3 = {7471103, 8300544, {
 	{"metadata", 8265728, 8298495},
 	{"misc", 8298496, 8300543},
 }};
+
+/* the table with CP_DEBUG: p22 and the start of p23 (USERDATA) as shipped, and
+ * the entry CP_DEBUG moves to */
+static const struct part CPD = {"CP_DEBUG", 8003584, 8013823};
+#define CPD_USERDATA_FIRST 8013824
+#define CP_DEBUG_SECTORS 10240
+#define MOVED_CP_DEBUG (FIRST_ADDED + N_ADDED)
 
 static uint32_t crc_table[256];
 static void crc_init(void)
@@ -209,6 +226,33 @@ static int is_factory(uint8_t *t, uint64_t disk)
 	return empty_from(t, 23);
 }
 
+static int is_factory_cpdebug(uint8_t *t, uint64_t disk)
+{
+	if (!header_ok(t, disk)) return 0;
+	for (int n = 1; n <= 21; n++)
+		if (!factory_entry_ok(t, n)) return 0;
+	uint8_t *c = entry(t, 22), *u = entry(t, 23);
+	if (memcmp(c, TYPE_GUID, 16) || !name_is(c, CPD.name) ||
+	    le64(c + 32) != CPD.first || le64(c + 40) != CPD.last)
+		return fail("p22 is not CP_DEBUG as expected");
+	if (memcmp(u, TYPE_GUID, 16) || !name_is(u, "USERDATA") ||
+	    le64(u + 32) != CPD_USERDATA_FIRST)
+		return fail("p23 is not USERDATA after CP_DEBUG");
+	if (le64(u + 40) <= V3.userdata_first + CP_DEBUG_SECTORS || le64(u + 40) > disk - 34)
+		return fail("USERDATA runs past the disk or is too small");
+	return empty_from(t, 24);
+}
+
+/* CP_DEBUG right after USERDATA, where migrate_cpdebug puts it */
+static int has_moved_cp_debug(uint8_t *t, uint64_t disk)
+{
+	uint8_t *e = entry(t, MOVED_CP_DEBUG);
+	uint64_t first = le64(e + 32), last = le64(e + 40);
+	return !memcmp(e, TYPE_GUID, 16) && name_is(e, CPD.name) &&
+	       first == le64(entry(t, 22) + 40) + 1 &&
+	       last == first + CP_DEBUG_SECTORS - 1 && last <= disk - 34;
+}
+
 static int is_layout(uint8_t *t, uint64_t disk, const struct layout *l)
 {
 	if (!header_ok(t, disk)) return 0;
@@ -234,7 +278,8 @@ static int is_layout(uint8_t *t, uint64_t disk, const struct layout *l)
 		    le64(e + 40) != l->added[i].last)
 			return fail("p23-p25 are not the layout's partitions");
 	}
-	return empty_from(t, FIRST_ADDED + N_ADDED);
+	return empty_from(t, l == &V3 && has_moved_cp_debug(t, disk)
+			     ? MOVED_CP_DEBUG + 1 : FIRST_ADDED + N_ADDED);
 }
 
 /* p1-p18 as shipped, every used entry from p19 with Samsung's type between
@@ -292,6 +337,18 @@ static void migrate(uint8_t *t)
 		new_entry(entry(t, FIRST_ADDED + i), &V3.added[i]);
 }
 
+/* from the factory table with CP_DEBUG: USERDATA becomes p22 and gives its
+ * last sectors to CP_DEBUG */
+static void migrate_cpdebug(uint8_t *t)
+{
+	uint64_t end = le64(entry(t, 23) + 40);
+	struct part cp = {CPD.name, end - CP_DEBUG_SECTORS + 1, end};
+	struct part data = {"USERDATA", V3.userdata_first, cp.first - 1};
+	new_entry(entry(t, 22), &data);
+	migrate(t);
+	new_entry(entry(t, MOVED_CP_DEBUG), &cp);
+}
+
 /* from a changed-from-system table: p19-p22 as shipped, USERDATA up to
  * `end`, nothing after them */
 static void rebuild(uint8_t *t, uint64_t end)
@@ -319,6 +376,17 @@ static void revert(uint8_t *t)
 	put64(e + 40, FACTORY[18].last);
 	put64(entry(t, 22) + 32, FACTORY[21].first);
 	memset(entry(t, FIRST_ADDED), 0, N_ADDED * ENTRY_SIZE);
+}
+
+/* from a v3 table with CP_DEBUG */
+static void revert_cpdebug(uint8_t *t)
+{
+	struct part data = {"USERDATA", CPD_USERDATA_FIRST,
+			    le64(entry(t, MOVED_CP_DEBUG) + 40)};
+	revert(t);
+	memset(entry(t, MOVED_CP_DEBUG), 0, ENTRY_SIZE);
+	new_entry(entry(t, 22), &CPD);
+	new_entry(entry(t, 23), &data);
 }
 
 static int read_table(const char *f, uint8_t *b)
@@ -355,8 +423,11 @@ int main(int argc, char **argv)
 
 	int fac = is_factory(t, disk);
 	const char *why_not_factory = reason;
+	int cpd = is_factory_cpdebug(t, disk);
 	int mig = is_layout(t, disk, &V3);
 	const char *why_not_migrated = reason;
+	int mig_cpd = mig && has_moved_cp_debug(t, disk);
+	uint64_t moved_from = mig_cpd ? le64(entry(t, MOVED_CP_DEBUG) + 32) : 0;
 	int v1 = is_layout(t, disk, &V1);
 	const char *why_not_v1 = reason;
 	int v2 = is_layout(t, disk, &V2);
@@ -366,7 +437,8 @@ int main(int argc, char **argv)
 
 	if (!strcmp(argv[1], "status") && argc == 4) {
 		if (fac) { puts("factory"); return 0; }
-		if (mig) { puts("migrated"); return 3; }
+		if (cpd) { puts("factory-cpdebug"); return 0; }
+		if (mig) { puts(mig_cpd ? "migrated-cpdebug" : "migrated"); return 3; }
 		if (v1) { puts("migrated-v1"); return 4; }
 		if (v2) { puts("migrated-v2"); return 5; }
 		if (end) { puts("changed-from-system"); return 6; }
@@ -381,6 +453,8 @@ int main(int argc, char **argv)
 			rename_v2(t);
 		} else if (fac || v1) {
 			migrate(t);
+		} else if (cpd) {
+			migrate_cpdebug(t);
 		} else if (end && !mig) {
 			rebuild(t, end);
 			migrate(t);
@@ -396,15 +470,26 @@ int main(int argc, char **argv)
 				why_not_migrated, why_not_v1, why_not_v2);
 			return 1;
 		}
-		revert(t);
+		if (mig_cpd)
+			revert_cpdebug(t);
+		else
+			revert(t);
 	} else {
 		goto usage;
 	}
 	finish(t, b, disk);
 	/* final check: the result must read back as the expected layout */
-	int ok = !strcmp(argv[1], "migrate") ? is_layout(t, disk, &V3) : is_factory(t, disk);
+	int ok = !strcmp(argv[1], "migrate")
+		 ? is_layout(t, disk, &V3) && (!cpd || has_moved_cp_debug(t, disk))
+		 : mig_cpd ? is_factory_cpdebug(t, disk) : is_factory(t, disk);
 	if (!ok) { fprintf(stderr, "invalid result (%s): not writing\n", reason); return 1; }
 	if (!write_table(argv[4], t) || !write_table(argv[5], b)) return 2;
+	if (cpd || mig_cpd) {
+		/* where it is now, and where the new table has it */
+		unsigned long long from = cpd ? CPD.first : moved_from;
+		unsigned long long to = cpd ? le64(entry(t, MOVED_CP_DEBUG) + 32) : CPD.first;
+		printf("cp_debug %llu %llu %d\n", from, to, CP_DEBUG_SECTORS);
+	}
 	return 0;
 usage:
 	fprintf(stderr, "usage: gtaxl-gpt status|migrate|revert <primary.bin> <disk-sectors> [<new-primary> <new-backup>]\n");

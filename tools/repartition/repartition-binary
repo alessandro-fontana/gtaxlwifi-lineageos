@@ -18,6 +18,10 @@
 # converted too, if gtaxl-gpt finds p1-p18 exactly as shipped: everything
 # from SYSTEM onwards is rebuilt, and CACHE is formatted again.
 #
+# On a table with CP_DEBUG (SM-T585, or an SM-T580 flashed with its PIT),
+# CP_DEBUG is kept: its place goes to vbmeta, so it moves to p26, at the end
+# of USERDATA, with its content.
+#
 # Recovery arguments: $1 API version, $2 fd for ui_print, $3 zip path.
 
 OUTFD=$2
@@ -121,9 +125,26 @@ save_table() {
 }
 [ -n "$CHANGED" ] || save_table
 
+# gtaxl-gpt tells where CP_DEBUG is and where it goes: copy it on the whole
+# disk and read it back from there
+move_cp_debug() {
+	read -r NAME FROM TO COUNT < "$T/move.txt" && [ "$NAME" = cp_debug ] || die "no place for CP_DEBUG, $1"
+	dd if=$DISK of=$T/cp_debug.bin bs=512 skip=$FROM count=$COUNT 2>>"$LOG" || die "reading CP_DEBUG, $1"
+	dd if=$T/cp_debug.bin of=$DISK bs=512 seek=$TO 2>>"$LOG" || die "writing CP_DEBUG, $1"
+	sync
+	blockdev --flushbufs $DISK 2>>"$LOG"
+	dd if=$DISK of=$T/cp_debug.new bs=512 skip=$TO count=$COUNT 2>>"$LOG"
+	cmp -s $T/cp_debug.bin $T/cp_debug.new || die "CP_DEBUG does not read back the same, $1"
+}
+
 step "computing the new table"
-"$T/gtaxl/gtaxl-gpt" migrate "$T/gpt.bin" "$SECTORS" "$T/primary.bin" "$T/backup.bin" >>"$LOG" 2>&1 \
+"$T/gtaxl/gtaxl-gpt" migrate "$T/gpt.bin" "$SECTORS" "$T/primary.bin" "$T/backup.bin" >$T/move.txt 2>>"$LOG" \
 	|| die "computing the new table, nothing written"
+# before the table: if this fails, CP_DEBUG and its table are still as they were
+if [ "$STATUS" = factory-cpdebug ]; then
+	step "table with CP_DEBUG: CP_DEBUG moves to p26, at the end of USERDATA"
+	move_cp_debug "the table is unchanged"
+fi
 step "writing the table (backup, then primary)"
 write_table
 
