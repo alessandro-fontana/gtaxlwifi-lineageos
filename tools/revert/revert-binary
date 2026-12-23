@@ -13,6 +13,9 @@
 # LineageOS 21 is installed, the tablet starts only the recovery and
 # download mode.
 #
+# If the table has CP_DEBUG (p26), it came from the LTE model (SM-T585): the
+# table of that model is restored, with CP_DEBUG as p22 and USERDATA as p23.
+#
 # Recovery arguments: $1 API version, $2 fd for ui_print, $3 zip path.
 
 OUTFD=$2
@@ -70,6 +73,15 @@ if mount -t ext4 ${DISK}p20 /tmp/gtaxl-cache 2>>"$LOG"; then
 	step "table found saved in cache/${C##*/}"
 fi
 
+P_DATA=22
+DATA_FIRST=8003584
+if [ "$STATUS" = migrated-lte ]; then
+	step "table of the LTE model: CP_DEBUG goes back to p22"
+	dd if=${DISK}p26 of=$T/cp_debug.bin bs=1048576 2>>"$LOG" || die "reading CP_DEBUG, nothing written"
+	P_DATA=23
+	DATA_FIRST=8013824
+fi
+
 # Erase the install image markers first, so that an interrupted revert
 # cannot leave a factory table that still looks installed: the liblp
 # metadata at the start of SYSTEM and the start of "boot" in both layouts.
@@ -96,11 +108,15 @@ printf '%s 0 0\n' system product system_ext vendor vendor_dlkm system_dlkm > $T/
 blockdev --rereadpt $DISK 2>>"$LOG" \
 	|| die "the kernel did not reread the table. The factory table is written and the tablet is safe: reboot to the recovery; USERDATA is formatted by the next install"
 sleep 2
-[ ! -e /sys/class/block/mmcblk0p23 ] && [ "$(cat /sys/class/block/mmcblk0p22/start)" = 8003584 ] \
+[ ! -e /sys/class/block/mmcblk0p$((P_DATA + 1)) ] && [ "$(cat /sys/class/block/mmcblk0p$P_DATA/start)" = $DATA_FIRST ] \
 	|| die "the kernel still sees the old partitions: reboot to the recovery before installing anything"
 
-step "USERDATA (p22): ext4, all data erased"
-mke2fs -F -t ext4 ${DISK}p22 >>"$LOG" 2>&1 || die "mke2fs USERDATA"
+if [ -f $T/cp_debug.bin ]; then
+	dd if=$T/cp_debug.bin of=${DISK}p22 bs=1048576 2>>"$LOG" || ui "the content of CP_DEBUG could not be copied"
+fi
+
+step "USERDATA (p$P_DATA): ext4, all data erased"
+mke2fs -F -t ext4 ${DISK}p$P_DATA >>"$LOG" 2>&1 || die "mke2fs USERDATA"
 
 sync
 ui ""

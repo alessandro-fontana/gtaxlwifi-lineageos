@@ -18,6 +18,9 @@
 # converted too, if gtaxl-gpt finds p1-p18 exactly as shipped: everything
 # from SYSTEM onwards is rebuilt, and CACHE is formatted again.
 #
+# On the table of the LTE model (SM-T585), CP_DEBUG is kept: its place goes to
+# vbmeta, so it moves to p26, at the end of USERDATA, with its content.
+#
 # Recovery arguments: $1 API version, $2 fd for ui_print, $3 zip path.
 
 OUTFD=$2
@@ -121,6 +124,11 @@ save_table() {
 }
 [ -n "$CHANGED" ] || save_table
 
+if [ "$STATUS" = factory-lte ]; then
+	step "table of the LTE model: CP_DEBUG moves to p26"
+	dd if=${DISK}p22 of=$T/cp_debug.bin bs=1048576 2>>"$LOG" || die "reading CP_DEBUG, nothing written"
+fi
+
 step "computing the new table"
 "$T/gtaxl/gtaxl-gpt" migrate "$T/gpt.bin" "$SECTORS" "$T/primary.bin" "$T/backup.bin" >>"$LOG" 2>&1 \
 	|| die "computing the new table, nothing written"
@@ -141,6 +149,13 @@ blockdev --rereadpt $DISK 2>>"$LOG" \
 sleep 2
 [ "$(cat /sys/class/block/mmcblk0p22/start)" = $USERDATA_FIRST ] && [ -e /sys/class/block/mmcblk0p25 ] \
 	|| die "the kernel still sees the old partitions. The new table is written: reboot to the recovery and install LineageOS"
+
+if [ -f $T/cp_debug.bin ]; then
+	[ "$(blockdev --getsize64 ${DISK}p26)" = "$(stat -c %s $T/cp_debug.bin)" ] \
+		&& dd if=$T/cp_debug.bin of=${DISK}p26 bs=1048576 2>>"$LOG" \
+		|| ui "the content of CP_DEBUG could not be copied"
+	sync
+fi
 
 if [ -n "$CHANGED" ]; then
 	step "formatting CACHE"
