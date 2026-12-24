@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: shai8tei <voidptr@outlook.de>
+Date: Fri, 6 Nov 2026 00:04:02 +0100
+Subject: [PATCH] pan/mdg: Give bundles inserted after scheduling unique IDs
+
+Instructions inserted with mir_insert_instruction_{before,after}_scheduled
+never get a bundle_id, so it stays 0.
+
+Since commit c65afe541b7, mir_spill_register() compares bundle IDs to
+detect multiple writes to a spilled node in the same bundle, in which case
+it reuses the previous store instead of creating a new one. A node written
+by moves that were inserted when spilling a texture write can therefore
+lose stores: all of those moves have ID 0, even across blocks, so only the
+first one gets a store. Fills then read a stale value from the TLS slot.
+
+For example, this shader pattern writes the same node from two blocks:
+
+    block0: TEX r293 <- prim.uv_rect
+    block1: TEX r293 <- seg.uv_rect
+
+After spilling, block1 moves the texture result to R26 but has no ST.128,
+so the later LD.128 always returns prim.uv_rect.
+
+This miscompiles the WebRender ps_quad_textured vertex shader on Mali-T860
+(6 spills, 13 fills), which samples the wrong part of the texture for
+segmented quads. In Firefox this shows up as broken rounded corners,
+transformed elements and missing UI icons.
+
+Assign IDs from a separate range in mir_bundle_for_op() so that inserted
+bundles do not alias each other or scheduled bundles. This also stops the
+"reads in the same bundle" loop in mir_spill_register() from treating
+neighbouring inserted instructions as part of the same bundle.
+
+Fixes: c65afe541b7 ("pan/mdg: Fix multiple spilt writes in the same bundle")
+Generated-by: LLM
+---
+ src/panfrost/compiler/midgard/compiler.h | 4 ++++
+ src/panfrost/compiler/midgard/mir.c      | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/src/panfrost/compiler/midgard/compiler.h b/src/panfrost/compiler/midgard/compiler.h
+index 4757873..7abe31b 100644
+--- a/src/panfrost/compiler/midgard/compiler.h
++++ b/src/panfrost/compiler/midgard/compiler.h
+@@ -297,6 +297,10 @@ typedef struct compiler_context {
+ 
+    unsigned quadword_count;
+ 
++   /* Bundles inserted after scheduling (spilling) get IDs from their own
++    * range, so that they never alias each other or a scheduled bundle. */
++   unsigned inserted_bundle_count;
++
+    /* Bitmask of valid metadata */
+    unsigned metadata;
+ 
+diff --git a/src/panfrost/compiler/midgard/mir.c b/src/panfrost/compiler/midgard/mir.c
+index 0a36d18..87bd914 100644
+--- a/src/panfrost/compiler/midgard/mir.c
++++ b/src/panfrost/compiler/midgard/mir.c
+@@ -364,6 +364,10 @@ mir_bundle_for_op(compiler_context *ctx, const midgard_instruction *ins)
+ {
+    midgard_instruction *u = mir_upload_ins(ctx, ins);
+ 
++   /* Inserted after scheduling, so the scheduler did not assign an ID. RA
++    * relies on bundle IDs to tell bundles apart when spilling. */
++   u->bundle_id = (1u << 31) | ctx->inserted_bundle_count++;
++
+    midgard_bundle bundle = {
+       .tag = ins->type,
+       .instruction_count = 1,
+-- 
+2.56.1
+
