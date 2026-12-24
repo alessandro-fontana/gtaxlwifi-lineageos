@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Davide Palma (ElDavo)" <github@davidepalma.it>
+Date: Thu, 24 Dec 2026 01:16:13 +0100
+Subject: [PATCH] pan/mdg: Spill from the aliased class if the failed one has
+ nothing left
+
+With MIDGARD_INTERPIPE_REG_ALIASING (T720, T820, T830) texture inputs
+use the same two registers as load/store inputs, and texture results use
+the work registers r0 and r1. When a node of one of those classes does
+not fit, mir_choose_spill_node() only looks at nodes of the same class.
+The registers can all be taken by nodes of the other class, though, and
+then there is nothing to spill:
+
+   ERROR: Failed to choose spill node
+
+mir_ra() returns without a register allocation and the shader is used
+anyway, so the GPU stops with INSTR_INVALID_ENC and the draw is lost.
+
+If there is no candidate in the class that failed, look in the one that
+has the same registers. Shaders that compiled before are not affected.
+
+This fixes the brush_image and brush_opacity vertex shaders of Firefox's
+WebRender on Mali-T830, where page content was missing or black.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Wa3ghPCZ1QKnLFf4Kt1yuJ
+---
+ src/panfrost/compiler/midgard/midgard_ra.c | 51 +++++++++++++++++++++-
+ 1 file changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/midgard/midgard_ra.c
+index 80ddc4a..26a8a4f 100644
+--- a/src/panfrost/compiler/midgard/midgard_ra.c
++++ b/src/panfrost/compiler/midgard/midgard_ra.c
+@@ -1190,8 +1190,12 @@ install_registers(compiler_context *ctx, struct lcra_state *l)
+ /* If register allocation fails, find the best spill node */
+ 
+ static signed
+-mir_choose_spill_node(compiler_context *ctx, struct lcra_state *l)
++mir_choose_spill_node_in_class(compiler_context *ctx, struct lcra_state *l,
++                               unsigned spill_class)
+ {
++   l->spill_class = spill_class;
++   memset(l->spill_cost, 0, sizeof(l->spill_cost[0]) * l->node_count);
++
+    /* We can't spill a previously spilled value or an unspill */
+ 
+    mir_foreach_instr_global(ctx, ins) {
+@@ -1208,6 +1212,46 @@ mir_choose_spill_node(compiler_context *ctx, struct lcra_state *l)
+    return lcra_get_best_spill_node(l);
+ }
+ 
++/* The class whose registers are the same as those of the given class on GPUs
++ * with MIDGARD_INTERPIPE_REG_ALIASING, see allocate_registers() */
++
++static unsigned
++mir_aliased_class(unsigned reg_class)
++{
++   switch (reg_class) {
++   case REG_CLASS_LDST:
++      return REG_CLASS_TEXR;
++   case REG_CLASS_TEXR:
++      return REG_CLASS_LDST;
++   case REG_CLASS_WORK:
++      return REG_CLASS_TEXW;
++   case REG_CLASS_TEXW:
++      return REG_CLASS_WORK;
++   default:
++      UNREACHABLE("Invalid class");
++   }
++}
++
++static signed
++mir_choose_spill_node(compiler_context *ctx, struct lcra_state *l)
++{
++   unsigned failed_class = l->spill_class;
++   signed node = mir_choose_spill_node_in_class(ctx, l, failed_class);
++
++   /* With aliased registers, the nodes in the way can all be of the other
++    * class: if there is nothing left to spill in the class that failed, spill
++    * one of those. */
++   if (node == -1 && (ctx->quirks & MIDGARD_INTERPIPE_REG_ALIASING)) {
++      node = mir_choose_spill_node_in_class(ctx, l,
++                                            mir_aliased_class(failed_class));
++
++      if (node == -1)
++         l->spill_class = failed_class;
++   }
++
++   return node;
++}
++
+ /* Once we've chosen a spill node, spill it */
+ 
+ static void
+@@ -1488,12 +1532,15 @@ mir_ra(compiler_context *ctx)
+ 
+    do {
+       if (spilled) {
++         /* Demoting uniforms only helps if it is work registers that ran out,
++          * not if one is spilled to make room for a texture result. */
++         bool out_of_work_regs = l->spill_class == REG_CLASS_WORK;
+          signed spill_node = mir_choose_spill_node(ctx, l);
+          unsigned uniforms = ctx->info->fau.count / 4;
+ 
+          /* It's a lot cheaper to demote uniforms to get more
+           * work registers than to spill to TLS. */
+-         if (l->spill_class == REG_CLASS_WORK && uniforms > 8) {
++         if (out_of_work_regs && uniforms > 8) {
+             mir_demote_uniforms(ctx, MAX2(uniforms - 4, 8));
+          } else if (spill_node == -1) {
+             fprintf(stderr, "ERROR: Failed to choose spill node\n");
+-- 
+2.56.1
+
