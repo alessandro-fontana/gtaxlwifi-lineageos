@@ -1,6 +1,6 @@
 #!/sbin/sh
 #
-# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-FileCopyrightText: The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 #
 # Converts the factory partition table of the SM-T580 to the layout
