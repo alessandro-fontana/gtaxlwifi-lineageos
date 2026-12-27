@@ -73,6 +73,7 @@ while read dir series; do
 done << 'END'
 frameworks/base                    frameworks_base
 hardware/interfaces                hardware_interfaces
+external/drm_hwcomposer-upstream   external_drm_hwcomposer-upstream
 external/minigbm-upstream          external_minigbm-upstream
 hardware/linaro/libpm              hardware_linaro_libpm
 external/v4l2_codec2               external_v4l2_codec2

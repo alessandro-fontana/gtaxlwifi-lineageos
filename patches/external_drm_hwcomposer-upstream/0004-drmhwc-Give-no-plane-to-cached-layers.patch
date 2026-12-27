@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alessandro Fontana <alessandro.fontana@pm.me>
+Date: Wed, 23 Dec 2026 15:13:30 +0100
+Subject: [PATCH 4/4] drmhwc: Give no plane to cached layers
+
+With layer caching, SurfaceFlinger sends the layers merged into another one
+with an alpha of 0 and their old buffer. The generic planner looked for a
+plane for each of them, ran out of planes and composited the whole screen on
+the GPU. Mark them as occluded, as the layer mapper planner does.
+
+Assisted-by: LLM
+Change-Id: I99bc7e92f9465e6fb97e006affa0c01649ce06f5
+---
+ compositor/GenericCompositionPlanner.cpp | 28 ++++++++++++++++++++++--
+ hwc/HwcLayer.h                           |  7 +++---
+ 2 files changed, 30 insertions(+), 5 deletions(-)
+
+diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+index b76f24c..89ec8d0 100644
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -27,6 +27,7 @@
+ #include "compositor/FlatteningController.h"
+ #include "compositor/ICompositorDisplay.h"
+ #include "compositor/LayerData.h"
++#include "compositor/mapper/MapperUtils.h"
+ #include "drm/CommitStatus.h"
+ #include "drm/DrmPlane.h"
+ #include "hwc/HwcLayer.h"
+@@ -48,11 +49,18 @@ const HwcLayer* GetCursorLayer(const std::vector<const HwcLayer*>& layers) {
+   return *it;
+ }
+ 
++bool IsCachedLayer(const HwcLayer* layer) {
++  const auto sf_type = layer->GetSfType();
++  return (sf_type == CompositionType::kDevice ||
++          sf_type == CompositionType::kDeviceOccluded) &&
++         IsLayerCached(*layer);
++}
++
+ }  // namespace
+ 
+ auto GenericCompositionPlanner::ValidateDisplay(
+     const ICompositorDisplay* display) -> ValidationResult {
+-  const auto layers = display->GetOrderLayersByZPos();
++  auto layers = display->GetOrderLayersByZPos();
+ 
+   const FlatteningController* flatcon = display->GetFlatCon();
+   if (flatcon != nullptr && flatcon->ShouldFlatten()) {
+@@ -67,6 +75,20 @@ auto GenericCompositionPlanner::ValidateDisplay(
+             .short_circuited = false};
+   }
+ 
++  // SurfaceFlinger keeps the layers it has cached into another one, but they
++  // are not visible and need no plane.
++  const auto all_layers = layers;
++  layers.erase(std::remove_if(layers.begin(), layers.end(), IsCachedLayer),
++               layers.end());
++
++  auto add_cached_layers = [&](CompositionTypeMap& composition_types) {
++    for (const auto* layer : all_layers) {
++      if (IsCachedLayer(layer)) {
++        composition_types[layer] = CompositionType::kDeviceOccluded;
++      }
++    }
++  };
++
+   // Without a color pipeline, planes show the buffers as they are: only the
+   // client can convert the layers that are not sRGB.
+   const bool convert_by_client = !display->UseColorPipeline() &&
+@@ -85,6 +107,7 @@ auto GenericCompositionPlanner::ValidateDisplay(
+     ValidatedComposition cursor_composition{
+         .composition_types = GetCompositionTypes(layers, 0, layers.size() - 1,
+                                                  /*use_cursor_plane=*/true)};
++    add_cached_layers(cursor_composition.composition_types);
+     use_cursor_plane = display->TestComposition(cursor_composition).success;
+   }
+ 
+@@ -99,6 +122,7 @@ auto GenericCompositionPlanner::ValidateDisplay(
+     validated_composition
+         .composition_types = GetCompositionTypes(layers, client_start,
+                                                  client_size, use_cursor_plane);
++    add_cached_layers(validated_composition.composition_types);
+ 
+     bool testing_needed = client_start != 0 || client_size != layers.size();
+     if (testing_needed) {
+@@ -134,7 +158,7 @@ auto GenericCompositionPlanner::ValidateDisplay(
+ 
+   // Final fallback: convert all layers to client composition.
+   if (!success) {
+-    validated_composition = GetFlattenedComposition(layers,
++    validated_composition = GetFlattenedComposition(all_layers,
+                                                     FlattenReason::
+                                                         kValidateFailed);
+     validated_composition.error_code = commit_status.error_code;
+diff --git a/hwc/HwcLayer.h b/hwc/HwcLayer.h
+index 95e7b6d..3e38182 100644
+--- a/hwc/HwcLayer.h
++++ b/hwc/HwcLayer.h
+@@ -74,9 +74,10 @@ class HwcLayer {
+     validated_type_ = type;
+   }
+   bool IsTypeChanged() const {
+-    // Occluded layers are exposed as client composited to
+-    // SurfaceFlinger.
+-    if (sf_type_ == CompositionType::kClient &&
++    // Occluded layers keep the type SurfaceFlinger asked for. As client, it
++    // would draw the buffer they are cached in a second time.
++    if ((sf_type_ == CompositionType::kClient ||
++         sf_type_ == CompositionType::kDevice) &&
+         validated_type_ == CompositionType::kDeviceOccluded) {
+       return false;
+     }
+-- 
+2.47.3
+

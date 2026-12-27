@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alessandro Fontana <alessandro.fontana@pm.me>
+Date: Wed, 23 Dec 2026 16:59:21 +0100
+Subject: [PATCH 3/4] drmhwc: Fix index of client target in plan
+
+The client target is looked up in the plan by the z order of the lowest
+client layer. The plan has no entry for the occluded and solid color
+layers, so with one of them below, that index is one of another layer or
+past the end of the vector, and the composer crashes while it updates the
+client target.
+
+Store the position in the plan.
+
+Assisted-by: LLM
+Change-Id: I22cb2fe0edddb13aca87cf2fb4912334908d86a1
+---
+ hwc/HwcDisplay.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 75bc373..20cafab 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -1511,8 +1511,11 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+   auto composition = LayerToPlaneJoiningPlan::
+       CreateLayerToPlaneJoiningPlan(GetPipe(), std::move(composition_layers),
+                                     std::move(cursor_layer));
+-  if (composition) {
+-    composition->client_z_order = client_z_order;
++  if (composition && client_z_order.has_value()) {
++    // The plan has no entry for the occluded and solid color layers: store the
++    // position of the client target in it, not the z order of the layer.
++    composition->client_z_order = static_cast<int>(
++        std::distance(z_map.begin(), z_map.find(client_z_order.value())));
+   }
+   return composition;
+ }
+-- 
+2.47.3
+
