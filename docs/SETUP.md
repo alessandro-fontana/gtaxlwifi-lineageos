@@ -76,6 +76,7 @@ hardware/interfaces                hardware_interfaces
 external/drm_hwcomposer-upstream   external_drm_hwcomposer-upstream
 external/minigbm-upstream          external_minigbm-upstream
 hardware/linaro/libpm              hardware_linaro_libpm
+hardware/intel/sensors-iio         hardware_intel_sensors-iio
 external/v4l2_codec2               external_v4l2_codec2
 external/tinyhal                   external_tinyhal
 packages/apps/Aperture             packages_apps_Aperture
