@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alessandro Fontana <alessandro.fontana@pm.me>
+Date: Mon, 21 Dec 2026 12:34:58 +0100
+Subject: [PATCH] pm: Check for device admin as the system
+
+"Allow device admin install only in internal storage." checks in
+createSession() whether the app is a device admin when the volume
+chosen for it is not the internal one. The check asks
+DevicePolicyManager for the device owner with the identity of the
+caller, which needs MANAGE_USERS or MANAGE_PROFILE_AND_DEVICE_OWNERS.
+With an adopted SD card every installer without them gets
+SecurityException: Calling identity is not authorized, both for new
+apps and for updates of apps on the card.
+
+Clear the calling identity for the check, as done to choose the volume.
+
+Test: With an adopted SD card, install an app from F-Droid, and update
+      one that is on the card
+Assisted-by: LLM
+Change-Id: Idf8ab4c9e5b1562f9b5491848373395dd3640d14
+---
+ .../server/pm/PackageInstallerService.java      | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/services/core/java/com/android/server/pm/PackageInstallerService.java b/services/core/java/com/android/server/pm/PackageInstallerService.java
+index 946bc1191..f1714da31 100644
+--- a/services/core/java/com/android/server/pm/PackageInstallerService.java
++++ b/services/core/java/com/android/server/pm/PackageInstallerService.java
+@@ -1088,10 +1088,19 @@ public class PackageInstallerService extends IPackageInstaller.Stub implements
+                     Binder.restoreCallingIdentity(ident);
+                 }
+             }
+-            if (params.volumeUuid != null && params.appPackageName != null
+-                    && mPm.isPackageDeviceAdmin(params.appPackageName, userId)) {
+-                throw new IllegalArgumentException(
+-                        "Device Admin can only be installed on internal storage.");
++            if (params.volumeUuid != null && params.appPackageName != null) {
++                // Asking for the device owner needs permissions that installers do not have.
++                final boolean isDeviceAdmin;
++                final long ident = Binder.clearCallingIdentity();
++                try {
++                    isDeviceAdmin = mPm.isPackageDeviceAdmin(params.appPackageName, userId);
++                } finally {
++                    Binder.restoreCallingIdentity(ident);
++                }
++                if (isDeviceAdmin) {
++                    throw new IllegalArgumentException(
++                            "Device Admin can only be installed on internal storage.");
++                }
+             }
+         }
+ 
+-- 
+2.47.3
+
