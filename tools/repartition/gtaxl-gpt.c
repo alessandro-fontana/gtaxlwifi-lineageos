@@ -30,6 +30,11 @@
  * USERDATA, and nothing else differs from V3. That entry also tells `revert`
  * to write the table with CP_DEBUG back.
  *
+ * In that table HIDDEN may be larger than as shipped on the SM-T580 (220 MiB
+ * on an SM-T585), with CP_DEBUG and USERDATA later by the same amount. The
+ * new layout needs that place: HIDDEN gets the size in FACTORY, and `revert`
+ * keeps it.
+ *
  * Works on files only: reads the primary GPT (LBA 1-33) and writes a new
  * primary and backup. The caller writes them to the disk.
  *
@@ -105,8 +110,9 @@ static const struct layout V3 = {7471103, 8300544, {
 	{"misc", 8298496, 8300543},
 }};
 
-/* the table with CP_DEBUG: p22 and the start of p23 (USERDATA) as shipped, and
- * the entry CP_DEBUG moves to */
+/* the table with CP_DEBUG: p22 and the start of p23 (USERDATA) when HIDDEN has
+ * the size in FACTORY, as `revert` writes them, and the entry CP_DEBUG moves
+ * to */
 static const struct part CPD = {"CP_DEBUG", 8003584, 8013823};
 #define CPD_USERDATA_FIRST 8013824
 #define CP_DEBUG_SECTORS 10240
@@ -229,16 +235,24 @@ static int is_factory(uint8_t *t, uint64_t disk)
 static int is_factory_cpdebug(uint8_t *t, uint64_t disk)
 {
 	if (!header_ok(t, disk)) return 0;
-	for (int n = 1; n <= 21; n++)
+	for (int n = 1; n <= 20; n++)
 		if (!factory_entry_ok(t, n)) return 0;
-	uint8_t *c = entry(t, 22), *u = entry(t, 23);
+	const struct part *f = &FACTORY[20];
+	uint8_t *h = entry(t, 21), *c = entry(t, 22), *u = entry(t, 23);
+	uint64_t h_last = le64(h + 40), u_last = le64(u + 40);
+	if (memcmp(h, TYPE_GUID, 16) || !name_is(h, f->name) ||
+	    le64(h + 32) != f->first || h_last < f->last || h_last > disk - 34)
+		return fail("p21 is not HIDDEN as expected");
 	if (memcmp(c, TYPE_GUID, 16) || !name_is(c, CPD.name) ||
-	    le64(c + 32) != CPD.first || le64(c + 40) != CPD.last)
-		return fail("p22 is not CP_DEBUG as expected");
+	    le64(c + 32) != h_last + 1 || le64(c + 40) != h_last + CP_DEBUG_SECTORS)
+		return fail("p22 is not CP_DEBUG right after HIDDEN");
 	if (memcmp(u, TYPE_GUID, 16) || !name_is(u, "USERDATA") ||
-	    le64(u + 32) != CPD_USERDATA_FIRST)
+	    le64(u + 32) != h_last + CP_DEBUG_SECTORS + 1)
 		return fail("p23 is not USERDATA after CP_DEBUG");
-	if (le64(u + 40) <= V3.userdata_first + CP_DEBUG_SECTORS || le64(u + 40) > disk - 34)
+	/* CP_DEBUG's new place must fit after the new start of USERDATA and
+	 * must not overlap the old one */
+	if (u_last <= V3.userdata_first + CP_DEBUG_SECTORS ||
+	    u_last < le64(u + 32) + CP_DEBUG_SECTORS || u_last > disk - 34)
 		return fail("USERDATA runs past the disk or is too small");
 	return empty_from(t, 24);
 }
@@ -337,13 +351,14 @@ static void migrate(uint8_t *t)
 		new_entry(entry(t, FIRST_ADDED + i), &V3.added[i]);
 }
 
-/* from the factory table with CP_DEBUG: USERDATA becomes p22 and gives its
- * last sectors to CP_DEBUG */
+/* from the factory table with CP_DEBUG: HIDDEN gets the size in FACTORY,
+ * USERDATA becomes p22 and gives its last sectors to CP_DEBUG */
 static void migrate_cpdebug(uint8_t *t)
 {
 	uint64_t end = le64(entry(t, 23) + 40);
 	struct part cp = {CPD.name, end - CP_DEBUG_SECTORS + 1, end};
 	struct part data = {"USERDATA", V3.userdata_first, cp.first - 1};
+	put64(entry(t, 21) + 40, FACTORY[20].last);
 	new_entry(entry(t, 22), &data);
 	migrate(t);
 	new_entry(entry(t, MOVED_CP_DEBUG), &cp);
@@ -427,7 +442,8 @@ int main(int argc, char **argv)
 	int mig = is_layout(t, disk, &V3);
 	const char *why_not_migrated = reason;
 	int mig_cpd = mig && has_moved_cp_debug(t, disk);
-	uint64_t moved_from = mig_cpd ? le64(entry(t, MOVED_CP_DEBUG) + 32) : 0;
+	uint64_t cp_from = mig_cpd ? le64(entry(t, MOVED_CP_DEBUG) + 32)
+			 : cpd ? le64(entry(t, 22) + 32) : 0;
 	int v1 = is_layout(t, disk, &V1);
 	const char *why_not_v1 = reason;
 	int v2 = is_layout(t, disk, &V2);
@@ -486,7 +502,7 @@ int main(int argc, char **argv)
 	if (!write_table(argv[4], t) || !write_table(argv[5], b)) return 2;
 	if (cpd || mig_cpd) {
 		/* where it is now, and where the new table has it */
-		unsigned long long from = cpd ? CPD.first : moved_from;
+		unsigned long long from = cp_from;
 		unsigned long long to = cpd ? le64(entry(t, MOVED_CP_DEBUG) + 32) : CPD.first;
 		printf("cp_debug %llu %llu %d\n", from, to, CP_DEBUG_SECTORS);
 	}
