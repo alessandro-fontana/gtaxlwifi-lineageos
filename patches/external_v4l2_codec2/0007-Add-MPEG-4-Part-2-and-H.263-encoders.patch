@@ -1,7 +1,7 @@
 From 53b3a925d89c1b67a941ebc1227fe7a2439cd4d3 Mon Sep 17 00:00:00 2001
 From: Alessandro Fontana <alessandro.fontana@pm.me>
 Date: Sun, 11 Oct 2026 22:04:10 +0200
-Subject: [PATCH 7/9] Add MPEG-4 Part 2 and H.263 encoders
+Subject: [PATCH 07/10] Add MPEG-4 Part 2 and H.263 encoders
 
 Add c2.v4l2.mpeg4.encoder and c2.v4l2.h263.encoder for stateful V4L2
 devices, enabled with ro.vendor.v4l2_codec2.encoder.supported.{mpeg4,h263}:

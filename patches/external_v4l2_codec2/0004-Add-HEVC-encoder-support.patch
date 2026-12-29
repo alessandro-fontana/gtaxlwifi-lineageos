@@ -1,7 +1,7 @@
 From 778765c2eea06b8d993f4fe5f5dc6cf65e4a76d5 Mon Sep 17 00:00:00 2001
 From: Alessandro Fontana <alessandro.fontana@pm.me>
 Date: Sat, 26 Sep 2026 20:22:28 +0200
-Subject: [PATCH 4/9] Add HEVC encoder support
+Subject: [PATCH 04/10] Add HEVC encoder support
 
 Add c2.v4l2.hevc.encoder, enabled with
 ro.vendor.v4l2_codec2.encoder.supported.hevc:

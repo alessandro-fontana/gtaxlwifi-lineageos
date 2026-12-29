@@ -1,7 +1,7 @@
 From f4eec013c44bfb2b7a94b1dda0693a2a2c9d3bc0 Mon Sep 17 00:00:00 2001
 From: Alessandro Fontana <alessandro.fontana@pm.me>
 Date: Sat, 26 Sep 2026 12:50:23 +0200
-Subject: [PATCH 2/9] EncodeInterface: Add CPU_READ to input usage
+Subject: [PATCH 02/10] EncodeInterface: Add CPU_READ to input usage
 
 RGB input from GL is converted to NV12 by FormatConverter on the CPU.
 On SoCs without cache-coherent GPU buffers, only buffers allocated for

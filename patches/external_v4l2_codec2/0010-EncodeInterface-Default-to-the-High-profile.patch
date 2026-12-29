@@ -1,0 +1,37 @@
+From c278d23f61e360b36ae82a104ea0899427839083 Mon Sep 17 00:00:00 2001
+From: Alessandro Fontana <alessandro.fontana@pm.me>
+Date: Sat, 26 Dec 2026 21:49:05 +0100
+Subject: [PATCH 10/10] EncodeInterface: Default to the High profile
+
+The default was the lowest profile of the encoder. High gives a better
+picture at the same bitrate, for clients that do not ask for a profile.
+
+Assisted-by: LLM
+Change-Id: I8cf0de28101159ecbb4c045d84a7b9c59ff5fe17
+---
+ components/EncodeInterface.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/components/EncodeInterface.cpp b/components/EncodeInterface.cpp
+index 76a33c0..8400e8e 100644
+--- a/components/EncodeInterface.cpp
++++ b/components/EncodeInterface.cpp
+@@ -301,9 +301,14 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
+         outputMime = MEDIA_MIMETYPE_VIDEO_AVC;
+         C2Config::profile_t minProfile = static_cast<C2Config::profile_t>(
+                 *std::min_element(profiles.begin(), profiles.end()));
++        // High gives a better picture at the same bitrate, for clients that do not ask.
++        const bool hasHigh = std::find(profiles.begin(), profiles.end(),
++                                       C2Config::PROFILE_AVC_HIGH) != profiles.end();
++        const C2Config::profile_t defaultProfile =
++                hasHigh ? C2Config::PROFILE_AVC_HIGH : minProfile;
+         addParameter(
+                 DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
+-                        .withDefault(new C2StreamProfileLevelInfo::output(0u, minProfile,
++                        .withDefault(new C2StreamProfileLevelInfo::output(0u, defaultProfile,
+                                                                           C2Config::LEVEL_AVC_4_1))
+                         .withFields(
+                                 {C2F(mProfileLevel, profile).oneOf(profiles),
+-- 
+2.47.3
+
