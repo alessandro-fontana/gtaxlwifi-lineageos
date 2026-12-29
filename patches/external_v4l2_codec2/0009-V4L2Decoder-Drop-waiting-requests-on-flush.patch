@@ -1,0 +1,35 @@
+From ab3b4586e185c5febe4ad263770d8976ce647e34 Mon Sep 17 00:00:00 2001
+From: Alessandro Fontana <alessandro.fontana@pm.me>
+Date: Sat, 26 Dec 2026 21:49:05 +0100
+Subject: [PATCH 9/9] V4L2Decoder: Drop waiting requests on flush
+
+flush() only aborted the requests already sent to the device. Those still
+waiting for an input buffer were decoded after it, although the client
+had given up their works, and a picture without a work is an error.
+
+Assisted-by: LLM
+Change-Id: I6b88866e1aa5eaa35f3f8a5b4910932500bbff96
+---
+ v4l2/V4L2Decoder.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index e0a089a..9a775e4 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -716,6 +716,12 @@ void V4L2Decoder::flush() {
+         std::move(item.second).Run(VideoDecoder::DecodeStatus::kAborted);
+     }
+     mPendingDecodeCbs.clear();
++    // Also those of the buffers the device did not get yet. The client gives up
++    // their works, and a picture without a work is an error.
++    while (!mDecodeRequests.empty()) {
++        std::move(mDecodeRequests.front().decodeCb).Run(VideoDecoder::DecodeStatus::kAborted);
++        mDecodeRequests.pop();
++    }
+     mInputsAtDevice.clear();
+     mPendingPictures.clear();
+     if (mDrainCb) {
+-- 
+2.47.3
+

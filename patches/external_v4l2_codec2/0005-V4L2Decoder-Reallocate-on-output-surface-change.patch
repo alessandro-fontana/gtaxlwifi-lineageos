@@ -1,124 +1,424 @@
-From 1d012d726c49528457a0a6ab3bc20cd59ea73958 Mon Sep 17 00:00:00 2001
+From 8dc15d72af8d884f36dfafe4acc4105ef438e9e6 Mon Sep 17 00:00:00 2001
 From: Alessandro Fontana <alessandro.fontana@pm.me>
 Date: Sun, 27 Sep 2026 13:45:05 +0200
-Subject: [PATCH 5/8] V4L2Decoder: Reallocate on output surface change
+Subject: [PATCH 5/9] V4L2Decoder: Reallocate on output surface change
 
 When a client moves the decoder to another surface (setOutputSurface),
 the pictures queued to the old surface never return to the block pool,
 and the new surface only hands out buffers VideoFramePool has never
-seen. The pool dropped them all and the decoder starved.
+seen. The pool dropped them all and the decoder starved: the picture
+froze after the screen went off and on during a video.
 
-After a flush, watch whether known buffers still come back. If only
-unknown ones arrive for about half a second, report that the buffer set
-changed, and set up the output queue again as for a resolution change.
+MediaCodec numbers its surfaces upwards and the buffers carry that
+number. When a buffer of a newer surface comes, set up the output queue
+again as for a resolution change.
+
+The reference pictures are lost with the old buffers. Take back the
+input the device did not decode yet and go on at the next key frame, and
+report the frames in between as dropped so that the client goes on. Some
+streams only have a key frame at the beginning: after 300 frames decode
+anyway, except for VP8, where the device may stop with an error.
 
 Assisted-by: LLM
 Change-Id: I4ab0b4ec4f1424c13dc36cdd69a396aab6397b8f
 ---
- components/VideoFramePool.cpp                 | 25 +++++++++++++++++++
- .../v4l2_codec2/components/VideoFramePool.h   | 12 +++++++++
- v4l2/V4L2Decoder.cpp                          | 10 ++++++++
- 3 files changed, 47 insertions(+)
+ components/DecodeComponent.cpp                |  16 ++
+ components/VideoFramePool.cpp                 |  27 +++
+ .../v4l2_codec2/components/DecodeComponent.h  |   1 +
+ .../v4l2_codec2/components/VideoDecoder.h     |   2 +
+ .../v4l2_codec2/components/VideoFramePool.h   |  13 ++
+ v4l2/V4L2DecodeComponent.cpp                  |   2 +
+ v4l2/V4L2Decoder.cpp                          | 154 +++++++++++++++++-
+ v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h   |  19 ++-
+ 8 files changed, 229 insertions(+), 5 deletions(-)
 
+diff --git a/components/DecodeComponent.cpp b/components/DecodeComponent.cpp
+index 00880d7..bef5875 100644
+--- a/components/DecodeComponent.cpp
++++ b/components/DecodeComponent.cpp
+@@ -545,6 +545,22 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
+     pumpReportWork();
+ }
+ 
++void DecodeComponent::onFrameDropped(int32_t bitstreamId) {
++    ALOGV("%s(bitstreamId=%d)", __func__, bitstreamId);
++    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
++
++    // Works without a picture, like CSD, may have been reported already.
++    auto it = mWorksAtDecoder.find(bitstreamId);
++    if (it == mWorksAtDecoder.end()) return;
++
++    C2Work* work = it->second.get();
++    if (work->input.flags & C2FrameData::FLAG_CODEC_CONFIG) return;
++
++    work->worklets.front()->output.flags = C2FrameData::FLAG_DROP_FRAME;
++    mOutputBitstreamIds.push(bitstreamId);
++    pumpReportWork();
++}
++
+ void DecodeComponent::detectNoShowFrameWorksAndReportIfFinished(
+         const C2WorkOrdinalStruct& currOrdinal) {
+     ATRACE_CALL();
 diff --git a/components/VideoFramePool.cpp b/components/VideoFramePool.cpp
-index ae5cd34..466d6b9 100644
+index ae5cd34..6f5e2fd 100644
 --- a/components/VideoFramePool.cpp
 +++ b/components/VideoFramePool.cpp
-@@ -175,6 +175,13 @@ bool VideoFramePool::shouldDropBuffer(uint32_t bufferId) {
+@@ -19,6 +19,7 @@
+ #include <base/memory/ptr_util.h>
+ #include <base/time/time.h>
+ #include <log/log.h>
++#include <ui/GraphicBuffer.h>
+ 
+ #include <v4l2_codec2/common/VideoTypes.h>
+ #include <v4l2_codec2/plugin_store/DmabufHelpers.h>
+@@ -175,6 +176,23 @@ bool VideoFramePool::shouldDropBuffer(uint32_t bufferId) {
      return true;
  }
  
-+void VideoFramePool::watchBufferSet() {
-+    ALOGV("%s()", __func__);
-+    ALOG_ASSERT(mClientTaskRunner->RunsTasksInCurrentSequence());
++bool VideoFramePool::isFromNewSurface(const C2Block2D& block) {
++    if (mBlockPool->getAllocatorId() != C2PlatformAllocatorStore::IGBA) return false;
 +
-+    mWatchBufferSet = true;
++    std::shared_ptr<_C2BlockPoolData> data = _C2BlockFactory::GetGraphicBlockPoolData(block);
++    AHardwareBuffer* buf = nullptr;
++    if (!data || data->getType() != _C2BlockPoolData::TYPE_AHWBUFFER ||
++        !_C2BlockFactory::GetAHardwareBuffer(data, &buf) || !buf) {
++        return false;
++    }
++
++    // MediaCodec numbers its surfaces upwards. Buffers without a surface have 0.
++    const uint32_t generation = GraphicBuffer::fromAHardwareBuffer(buf)->getGenerationNumber();
++    if (generation == 0) return false;
++    if (mGeneration == 0) mGeneration = generation;
++    return static_cast<int32_t>(generation - mGeneration) > 0;
 +}
 +
  bool VideoFramePool::getVideoFrame(GetVideoFrameCB cb) {
      ALOGV("%s()", __func__);
      ALOG_ASSERT(mClientTaskRunner->RunsTasksInCurrentSequence());
-@@ -252,11 +259,29 @@ void VideoFramePool::getVideoFrameTask() {
+@@ -251,6 +269,15 @@ void VideoFramePool::getVideoFrameTask() {
+         if (bufferId) {
              ALOGV("%s(): Got buffer with id = %u", __func__, *bufferId);
  
-             if (shouldDropBuffer(*bufferId)) {
-+                // About half a second of retries, with the backoff below.
-+                constexpr size_t kUnknownBuffersLimit = 30;
++            if (isFromNewSurface(*block)) {
++                ALOGI("%s(): the client moved to another surface", __func__);
++                mBufferSetChanged = true;
++                mClientTaskRunner->PostTask(
++                        FROM_HERE, ::base::BindOnce(&VideoFramePool::onVideoFrameReady,
++                                                    mClientWeakThis, std::nullopt));
++                return;
++            }
 +
+             if (shouldDropBuffer(*bufferId)) {
                  // We drop buffer, since we got more then needed.
                  ALOGV("%s(): Dropping allocated buffer with id = %u", __func__, *bufferId);
-                 bufferId = std::nullopt;
-                 block.reset();
-                 err = C2_TIMED_OUT;
-+
-+                if (mWatchBufferSet && ++mUnknownInARow >= kUnknownBuffersLimit) {
-+                    ALOGI("%s(): only unknown buffers since the flush, the buffer set changed",
-+                          __func__);
-+                    mWatchBufferSet = false;
-+                    mUnknownInARow = 0;
-+                    mBufferSetChanged = true;
-+                    mClientTaskRunner->PostTask(
-+                            FROM_HERE, ::base::BindOnce(&VideoFramePool::onVideoFrameReady,
-+                                                        mClientWeakThis, std::nullopt));
-+                    return;
-+                }
-+            } else {
-+                mWatchBufferSet = false;
-+                mUnknownInARow = 0;
-             }
-         }
-     }
+diff --git a/components/include/v4l2_codec2/components/DecodeComponent.h b/components/include/v4l2_codec2/components/DecodeComponent.h
+index 27905c7..210f8d7 100644
+--- a/components/include/v4l2_codec2/components/DecodeComponent.h
++++ b/components/include/v4l2_codec2/components/DecodeComponent.h
+@@ -78,6 +78,7 @@ protected:
+ 
+     // Finish callbacks of each method.
+     void onOutputFrameReady(std::unique_ptr<VideoFrame> frame);
++    void onFrameDropped(int32_t bitstreamId);
+     void onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStatus status);
+     void onDrainDone(VideoDecoder::DecodeStatus status);
+     void onFlushDone();
+diff --git a/components/include/v4l2_codec2/components/VideoDecoder.h b/components/include/v4l2_codec2/components/VideoDecoder.h
+index 3e3fec4..ff35504 100644
+--- a/components/include/v4l2_codec2/components/VideoDecoder.h
++++ b/components/include/v4l2_codec2/components/VideoDecoder.h
+@@ -30,6 +30,8 @@ public:
+             const ui::Size& size, HalPixelFormat pixelFormat, size_t numOutputBuffers)>;
+     using DecodeCB = ::base::OnceCallback<void(DecodeStatus)>;
+     using OutputCB = ::base::RepeatingCallback<void(std::unique_ptr<VideoFrame>)>;
++    // Tells that no picture will come for the bitstream buffer with this id.
++    using DroppedCB = ::base::RepeatingCallback<void(int32_t bitstreamId)>;
+     using ErrorCB = ::base::RepeatingCallback<void()>;
+ 
+     virtual ~VideoDecoder();
 diff --git a/components/include/v4l2_codec2/components/VideoFramePool.h b/components/include/v4l2_codec2/components/VideoFramePool.h
-index 6bebc37..0496c6b 100644
+index 6bebc37..fade5d2 100644
 --- a/components/include/v4l2_codec2/components/VideoFramePool.h
 +++ b/components/include/v4l2_codec2/components/VideoFramePool.h
-@@ -42,6 +42,13 @@ public:
+@@ -42,6 +42,11 @@ public:
      // be dropped directly.
      bool getVideoFrame(GetVideoFrameCB cb);
  
-+    // Watches for the client moving to another surface, whose buffers are all
-+    // unknown to the pool. The watch ends at the first known buffer. If only
-+    // unknown buffers arrive for a while, the getVideoFrame() callback gets
-+    // nullopt and bufferSetChanged() returns true: a new pool is needed.
-+    void watchBufferSet();
++    // Returns true once the client moved to another surface. The buffers of the
++    // old surface never come back, so the getVideoFrame() callback gets nullopt
++    // and a new pool is needed.
 +    bool bufferSetChanged() const { return mBufferSetChanged; }
 +
  private:
      // |blockPool| is the C2BlockPool that we fetch graphic blocks from.
      // |maxBufferCount| maximum number of buffer that should should provide to client
-@@ -74,6 +81,11 @@ private:
+@@ -63,6 +68,9 @@ private:
+     // Returns true if a buffer shall not be handed to client.
+     bool shouldDropBuffer(uint32_t bufferId);
+ 
++    // Returns true if |block| belongs to a newer surface than the known buffers.
++    bool isFromNewSurface(const C2Block2D& block);
++
+     static std::optional<uint32_t> getBufferIdFromGraphicBlock(C2BlockPool& blockPool,
+                                                                const C2Block2D& block);
+ 
+@@ -74,6 +82,11 @@ private:
      // Contains known buffer ids that are valid for the pool.
      std::set<uint32_t> mBuffers;
  
-+    // See watchBufferSet(). |mUnknownInARow| is only used on the fetch thread.
-+    std::atomic<bool> mWatchBufferSet{false};
++    // Generation number of the surface the known buffers belong to, 0 if there
++    // is none. Only used on the fetch thread.
++    uint32_t mGeneration = 0;
 +    std::atomic<bool> mBufferSetChanged{false};
-+    size_t mUnknownInARow = 0;
 +
      const ui::Size mSize;
      const HalPixelFormat mPixelFormat;
      const C2MemoryUsage mMemoryUsage;
+diff --git a/v4l2/V4L2DecodeComponent.cpp b/v4l2/V4L2DecodeComponent.cpp
+index 284b094..7bf67b4 100644
+--- a/v4l2/V4L2DecodeComponent.cpp
++++ b/v4l2/V4L2DecodeComponent.cpp
+@@ -104,6 +104,8 @@ void V4L2DecodeComponent::startTask(c2_status_t* status, ::base::WaitableEvent*
+                                                          ::base::Unretained(this)),
+                                    ::base::BindRepeating(&V4L2DecodeComponent::onOutputFrameReady,
+                                                          ::base::Unretained(this)),
++                                   ::base::BindRepeating(&V4L2DecodeComponent::onFrameDropped,
++                                                         ::base::Unretained(this)),
+                                    ::base::BindRepeating(&V4L2DecodeComponent::reportError,
+                                                          ::base::Unretained(this), C2_CORRUPTED),
+                                    mDecoderTaskRunner, mIsSecure);
 diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
-index 52b63b1..d566fb0 100644
+index 52b63b1..f2ac8d4 100644
 --- a/v4l2/V4L2Decoder.cpp
 +++ b/v4l2/V4L2Decoder.cpp
-@@ -586,6 +586,8 @@ void V4L2Decoder::flush() {
-     // a buffer is DQBUF from output queue. Now all the buffers are dropped at mOutputQueue, we
-     // have to trigger tryFetchVideoFrame() here.
-     if (mVideoFramePool) {
-+        // A flush is also where a client moves to another surface.
-+        mVideoFramePool->watchBufferSet();
-         tryFetchVideoFrame();
-     }
+@@ -31,6 +31,60 @@ namespace {
+ // Extra buffers for transmitting in the whole video pipeline.
+ constexpr size_t kNumExtraOutputBuffers = 4;
  
-@@ -849,6 +851,14 @@ void V4L2Decoder::onVideoFrameReady(
++enum class PictureType {
++    kNone,  // No picture, for example only parameter sets.
++    kKey,   // Decoding can start here.
++    kDelta,
++};
++
++template <typename Parser>
++PictureType getNalPictureType(const uint8_t* data, size_t size, uint8_t maxSliceType,
++                              uint8_t firstKeyType, uint8_t lastKeyType) {
++    Parser parser(data, size);
++    bool hasSlice = false;
++    bool hasSPS = false;
++    while (parser.locateNextNal()) {
++        if (parser.length() == 0) continue;
++        const uint8_t type = parser.type();
++        if (type >= firstKeyType && type <= lastKeyType) return PictureType::kKey;
++        if (type == Parser::kSPSType) hasSPS = true;
++        // H.264 has no slices of type 0.
++        if (type <= maxSliceType && (type > 0 || maxSliceType > H264NalParser::kIDRType)) {
++            hasSlice = true;
++        }
++    }
++    if (!hasSlice) return PictureType::kNone;
++    // Streams with open GOPs repeat the SPS at the pictures one can seek to.
++    return hasSPS ? PictureType::kKey : PictureType::kDelta;
++}
++
++PictureType getPictureType(const ConstBitstreamBuffer& buffer, VideoCodec codec) {
++    // Types 0-9 are HEVC slices, 16-21 those of pictures to start at (BLA, IDR, CRA).
++    constexpr uint8_t kHEVCMaxSliceType = 9;
++    constexpr uint8_t kHEVCFirstIRAPType = 16;
++    constexpr uint8_t kHEVCLastIRAPType = 21;
++
++    C2ReadView view = buffer.dmabuf.map().get();
++    if (view.error() != C2_OK || buffer.offset + buffer.size > view.capacity()) {
++        return PictureType::kKey;
++    }
++    const uint8_t* data = view.data() + buffer.offset;
++
++    switch (codec) {
++    case VideoCodec::H264:
++        return getNalPictureType<H264NalParser>(data, buffer.size, H264NalParser::kIDRType,
++                                                H264NalParser::kIDRType, H264NalParser::kIDRType);
++    case VideoCodec::HEVC:
++        return getNalPictureType<HEVCNalParser>(data, buffer.size, kHEVCMaxSliceType,
++                                                kHEVCFirstIRAPType, kHEVCLastIRAPType);
++    case VideoCodec::VP8:
++        if (buffer.size == 0) return PictureType::kNone;
++        return (data[0] & 0x1) ? PictureType::kDelta : PictureType::kKey;
++    default:
++        return PictureType::kKey;
++    }
++}
++
+ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
+     C2ReadView view = input.map().get();
+     const uint8_t* pos = view.data();
+@@ -69,12 +123,13 @@ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec
+ // static
+ std::unique_ptr<VideoDecoder> V4L2Decoder::Create(
+         uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
+-        const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb,
++        const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
++        DroppedCB droppedCb, ErrorCB errorCb,
+         scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure) {
+     std::unique_ptr<V4L2Decoder> decoder =
+             ::base::WrapUnique<V4L2Decoder>(new V4L2Decoder(debugStreamId, taskRunner));
+     if (!decoder->start(codec, inputBufferSize, minNumOutputBuffers, std::move(getPoolCb),
+-                        std::move(outputCb), std::move(errorCb), isSecure)) {
++                        std::move(outputCb), std::move(droppedCb), std::move(errorCb), isSecure)) {
+         return nullptr;
+     }
+     return decoder;
+@@ -116,7 +171,7 @@ V4L2Decoder::~V4L2Decoder() {
+ 
+ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
+                         const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
+-                        ErrorCB errorCb, bool isSecure) {
++                        DroppedCB droppedCb, ErrorCB errorCb, bool isSecure) {
+     ATRACE_CALL();
+     ALOGV("%s(codec=%s, inputBufferSize=%zu, minNumOutputBuffers=%zu)", __func__,
+           VideoCodecToString(codec), inputBufferSize, minNumOutputBuffers);
+@@ -125,6 +180,7 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
+     mMinNumOutputBuffers = minNumOutputBuffers;
+     mGetPoolCb = std::move(getPoolCb);
+     mOutputCb = std::move(outputCb);
++    mDroppedCb = std::move(droppedCb);
+     mErrorCb = std::move(errorCb);
+     mCodec = codec;
+     mIsSecure = isSecure;
+@@ -288,6 +344,76 @@ bool V4L2Decoder::setupMinimalOutputFormat() {
+     return false;
+ }
+ 
++bool V4L2Decoder::changeSurface() {
++    ATRACE_CALL();
++    ALOGV("%s()", __func__);
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++
++    // Take back what the device did not decode yet, to look for a key frame in it.
++    if (!mInputQueue->streamoff() || !mInputQueue->streamon()) {
++        ALOGE("Failed to restart the input queue.");
++        return false;
++    }
++    std::queue<DecodeRequest> requests;
++    for (auto& [id, buffer] : mInputsAtDevice) {
++        auto it = mPendingDecodeCbs.find(id);
++        if (it == mPendingDecodeCbs.end()) continue;
++        mPendingPictures.erase(id);
++        requests.push(DecodeRequest(std::move(buffer), std::move(it->second)));
++        mPendingDecodeCbs.erase(it);
++    }
++    mInputsAtDevice.clear();
++    while (!mDecodeRequests.empty()) {
++        requests.push(std::move(mDecodeRequests.front()));
++        mDecodeRequests.pop();
++    }
++    mDecodeRequests = std::move(requests);
++
++    if (!changeResolution()) return false;
++
++    // The pictures the device had decoded and not returned are gone.
++    for (const int32_t id : mPendingPictures) mDroppedCb.Run(id);
++    mPendingPictures.clear();
++
++    // While draining the last pictures were the ones that are gone.
++    if (mDrainCb) {
++        sendV4L2DecoderCmd(true);
++        std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kOk);
++        setState(State::Idle);
++    }
++
++    // The content of secure buffers cannot be read: go on with what comes.
++    mWaitForKeyFrame = !mIsSecure;
++    mNumSkipped = 0;
++
++    mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(&V4L2Decoder::pumpDecodeRequest, mWeakThis));
++    return true;
++}
++
++bool V4L2Decoder::skipUntilKeyFrame(const ConstBitstreamBuffer& buffer) {
++    // Some streams only have a key frame at the beginning. After about 10 s show
++    // damaged pictures instead of none. VP8 has to wait, the device may stop
++    // with an error if a reference picture is missing.
++    constexpr size_t kMaxSkipped = 300;
++
++    switch (getPictureType(buffer, mCodec)) {
++    case PictureType::kNone:
++        return false;
++    case PictureType::kDelta:
++        if (mCodec == VideoCodec::VP8 || mNumSkipped < kMaxSkipped) {
++            mNumSkipped++;
++            return true;
++        }
++        break;
++    case PictureType::kKey:
++        break;
++    }
++
++    ALOGI("%s(): decoding goes on after %zu skipped frames", __func__, mNumSkipped);
++    mWaitForKeyFrame = false;
++    return false;
++}
++
+ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+@@ -462,6 +588,14 @@ void V4L2Decoder::pumpDecodeRequest() {
+             return;
+         }
+ 
++        if (mWaitForKeyFrame && skipUntilKeyFrame(*mDecodeRequests.front().buffer)) {
++            auto request = std::move(mDecodeRequests.front());
++            mDecodeRequests.pop();
++            mDroppedCb.Run(request.buffer->id);
++            std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kOk);
++            continue;
++        }
++
+         auto dma_buf_id = getDmabufId(mDecodeRequests.front().buffer->dmabuf.handle()->data[0]);
+         if (!dma_buf_id) {
+             ALOGE("Failed to get dmabuf id");
+@@ -528,6 +662,8 @@ void V4L2Decoder::pumpDecodeRequest() {
+         }
+ 
+         mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
++        mInputsAtDevice.insert(std::make_pair(bitstreamId, std::move(request.buffer)));
++        mPendingPictures.insert(bitstreamId);
+     }
+ }
+ 
+@@ -550,6 +686,8 @@ void V4L2Decoder::flush() {
+         std::move(item.second).Run(VideoDecoder::DecodeStatus::kAborted);
+     }
+     mPendingDecodeCbs.clear();
++    mInputsAtDevice.clear();
++    mPendingPictures.clear();
+     if (mDrainCb) {
+         std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kAborted);
+     }
+@@ -632,6 +770,7 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
+         // Run the corresponding decode callback.
+         int32_t id = dequeuedBuffer->getTimeStamp().tv_sec;
+         ALOGV("DQBUF from input queue, bitstreamId=%d", id);
++        mInputsAtDevice.erase(id);
+         auto it = mPendingDecodeCbs.find(id);
+         if (it == mPendingDecodeCbs.end()) {
+             ALOGW("Callback is already abandoned.");
+@@ -674,6 +813,7 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
+             ALOGV("Send output frame(bitstreamId=%d) to client", bitstreamId);
+             frame->setBitstreamId(bitstreamId);
+             frame->setVisibleRect(mVisibleRect);
++            mPendingPictures.erase(bitstreamId);
+             mOutputCb.Run(std::move(frame));
+         } else {
+             // Workaround(b/168750131): If the buffer is not enqueued before the next drain is done,
+@@ -849,6 +989,14 @@ void V4L2Decoder::onVideoFrameReady(
      ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
  
      if (!frameWithBlockId) {
 +        if (mVideoFramePool && mVideoFramePool->bufferSetChanged()) {
-+            // The client moved to another surface, see VideoFramePool::watchBufferSet().
++            // The client moved to another surface, see VideoFramePool::bufferSetChanged().
 +            ALOGI("%s(): the output buffer set changed, reallocating", __func__);
-+            if (!changeResolution()) {
++            if (!changeSurface()) {
 +                onError();
 +            }
 +            return;
@@ -126,6 +426,71 @@ index 52b63b1..d566fb0 100644
          ALOGE("Got nullptr VideoFrame.");
          onError();
          return;
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+index c825f74..a4030f3 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+@@ -9,6 +9,7 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <set>
+ #include <optional>
+ #include <utility>
+ 
+@@ -41,7 +42,8 @@ public:
+     static std::unique_ptr<VideoDecoder> Create(
+             uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
+             const size_t minNumOutputBuffers, GetPoolCB getPoolCB, OutputCB outputCb,
+-            ErrorCB errorCb, scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure);
++            DroppedCB droppedCb, ErrorCB errorCb,
++            scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure);
+     ~V4L2Decoder() override;
+ 
+     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
+@@ -72,7 +74,7 @@ private:
+     V4L2Decoder(uint32_t debugStreamId, scoped_refptr<::base::SequencedTaskRunner> taskRunner);
+     bool start(const VideoCodec& codec, const size_t inputBufferSize,
+                const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
+-               ErrorCB errorCb, bool isSecure);
++               DroppedCB droppedCb, ErrorCB errorCb, bool isSecure);
+     bool setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize);
+ 
+     // Sets minimal resolution and allocates minimal amount of output buffers for
+@@ -88,6 +90,11 @@ private:
+     void serviceDeviceTask(bool event);
+     bool dequeueResolutionChangeEvent();
+     bool changeResolution();
++    // Sets up the output queue for the buffers of another surface. The reference
++    // pictures are lost, so decoding goes on at the next key frame.
++    bool changeSurface();
++    // Returns true if |buffer| has to be skipped while waiting for a key frame.
++    bool skipUntilKeyFrame(const ConstBitstreamBuffer& buffer);
+     bool setupOutputFormat(const ui::Size& size, const uint32_t requestedpixfmt);
+ 
+     void tryFetchVideoFrame();
+@@ -115,6 +122,13 @@ private:
+ 
+     std::queue<DecodeRequest> mDecodeRequests;
+     std::map<int32_t, DecodeCB> mPendingDecodeCbs;
++    // The buffers of |mPendingDecodeCbs|, to queue them again in changeSurface().
++    std::map<int32_t, std::unique_ptr<ConstBitstreamBuffer>> mInputsAtDevice;
++    // Ids of the buffers sent to the device whose picture did not come yet.
++    std::set<int32_t> mPendingPictures;
++    // See skipUntilKeyFrame().
++    bool mWaitForKeyFrame = false;
++    size_t mNumSkipped = 0;
+     // Marks that we need to wait for DRC before drain can complete.
+     bool mPendingDRC = false;
+     // Holds information about secure playback, which won't allow decoder to
+@@ -134,6 +148,7 @@ private:
+     size_t mMinNumOutputBuffers = 0;
+     GetPoolCB mGetPoolCb;
+     OutputCB mOutputCb;
++    DroppedCB mDroppedCb;
+     DecodeCB mDrainCb;
+     ErrorCB mErrorCb;
+ 
 -- 
 2.47.3
 

@@ -1,7 +1,7 @@
-From 19888e44c0702183e9196acf57d90bca1caea2c6 Mon Sep 17 00:00:00 2001
+From 315767c4f4efae520992bb59d7d52204a8e2aa0b Mon Sep 17 00:00:00 2001
 From: Alessandro Fontana <alessandro.fontana@pm.me>
 Date: Sun, 11 Oct 2026 22:00:36 +0200
-Subject: [PATCH 6/8] Add MPEG-4 Part 2 and H.263 decoders
+Subject: [PATCH 6/9] Add MPEG-4 Part 2 and H.263 decoders
 
 Add c2.v4l2.mpeg4.decoder and c2.v4l2.h263.decoder for stateful V4L2
 devices, enabled with ro.vendor.v4l2_codec2.decoder.supported.{mpeg4,h263}:
@@ -22,10 +22,10 @@ Change-Id: I20ec6e37439f37094360edbcb8b4f8d38707d479
  components/DecodeInterface.cpp                | 34 +++++++
  v4l2/V4L2ComponentCommon.cpp                  | 11 ++-
  v4l2/V4L2ComponentStore.cpp                   |  6 ++
- v4l2/V4L2Decoder.cpp                          | 18 ++++
+ v4l2/V4L2Decoder.cpp                          | 30 ++++++
  v4l2/V4L2Device.cpp                           | 97 +++++++++++++++++++
  .../v4l2_codec2/v4l2/V4L2ComponentCommon.h    |  2 +
- 10 files changed, 192 insertions(+), 3 deletions(-)
+ 10 files changed, 204 insertions(+), 3 deletions(-)
 
 diff --git a/common/Common.cpp b/common/Common.cpp
 index aba4a19..9803a19 100644
@@ -236,10 +236,29 @@ index e00bceb..3de1797 100644
      if (property_get_bool("ro.vendor.v4l2_codec2.decoder.supported.h264.secure", false))
          builder.decoder(V4L2ComponentName::kH264SecureDecoder, VideoCodec::H264,
 diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
-index d566fb0..3e06e41 100644
+index f2ac8d4..e0a089a 100644
 --- a/v4l2/V4L2Decoder.cpp
 +++ b/v4l2/V4L2Decoder.cpp
-@@ -59,6 +59,24 @@ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec
+@@ -80,6 +80,18 @@ PictureType getPictureType(const ConstBitstreamBuffer& buffer, VideoCodec codec)
+     case VideoCodec::VP8:
+         if (buffer.size == 0) return PictureType::kNone;
+         return (data[0] & 0x1) ? PictureType::kDelta : PictureType::kKey;
++    case VideoCodec::MPEG4:
++        // vop_coding_type follows the VOP start code (00 00 01 b6), 0 is intra.
++        for (size_t i = 0; i + 4 < buffer.size; i++) {
++            if (data[i] || data[i + 1] || data[i + 2] != 1 || data[i + 3] != 0xb6) continue;
++            return (data[i + 4] >> 6) ? PictureType::kDelta : PictureType::kKey;
++        }
++        return PictureType::kNone;
++    case VideoCodec::H263:
++        // See waitForDRC() for the bits. With PLUSPTYPE the type is elsewhere.
++        if (buffer.size < 5) return PictureType::kNone;
++        if (((data[4] >> 2) & 0x7) == 0x7) return PictureType::kKey;
++        return ((data[4] >> 1) & 0x1) ? PictureType::kDelta : PictureType::kKey;
+     default:
+         return PictureType::kKey;
+     }
+@@ -113,6 +125,24 @@ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec
      case VideoCodec::AV1:
          // This is not easily checked and is not breaking to ignore
          break;
